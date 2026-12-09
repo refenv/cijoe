@@ -316,3 +316,123 @@ def test_a_staged_image_is_replaced_not_written_to(tmp_path, monkeypatch):
         assert mod.diskimage_from_oras(Pulling(), image) == 0
         assert held.read() == b"staged"
     assert disk.read_bytes() == b"converted"
+
+
+def test_a_staged_tag_is_used_without_asking_the_registry(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod.oras, "resolve_ref", Unreachable)
+    disk = tmp_path / "image.qcow2"
+    disk.write_bytes(b"staged")
+    (tmp_path / "image.qcow2.digest").write_text(f"{DIGEST} +32G")
+    (tmp_path / "image.qcow2.ref").write_text(TAG)
+    image = {"oras": {"url": TAG}, "disk": {"path": str(disk), "grow": "32G"}}
+
+    # Unreachable would have it warn; that it does not tells that it did not ask
+    assert mod.diskimage_from_oras(FakeCijoe(), image) == 0
+
+
+def test_a_moved_tag_is_staged_again_only_on_refresh(tmp_path, monkeypatch):
+    moved = digest_of(BLOB)
+    asked = []
+    monkeypatch.setattr(
+        mod.oras, "resolve_ref", lambda ref: asked.append(ref) or Resolved(moved)
+    )
+    monkeypatch.setattr(mod, "qemu_img", converting())
+    disk = tmp_path / "image.qcow2"
+    disk.write_bytes(b"staged")
+    (tmp_path / "image.qcow2.digest").write_text(DIGEST)
+    (tmp_path / "image.qcow2.ref").write_text(TAG)
+    image = {"oras": {"url": TAG}, "disk": {"path": str(disk)}}
+
+    assert mod.diskimage_from_oras(FakeCijoe(), image) == 0
+    assert not asked and disk.read_bytes() == b"staged"
+
+    assert mod.diskimage_from_oras(Pulling(), image, refresh=True) == 0
+    assert asked and disk.read_bytes() == b"converted"
+    assert (tmp_path / "image.qcow2.digest").read_text() == moved
+
+
+def test_refresh_settles_for_the_staged_tag_without_the_registry(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod.oras, "resolve_ref", Unreachable)
+    disk = tmp_path / "image.qcow2"
+    disk.write_bytes(b"staged")
+    (tmp_path / "image.qcow2.digest").write_text(DIGEST)
+    (tmp_path / "image.qcow2.ref").write_text(TAG)
+    image = {"oras": {"url": TAG}, "disk": {"path": str(disk)}}
+
+    assert mod.diskimage_from_oras(FakeCijoe(), image, refresh=True) == 0
+
+
+def test_refresh_does_not_ask_the_registry_about_a_staged_digest(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod.oras, "resolve_ref", Unreachable)
+    disk = tmp_path / "image.qcow2"
+    disk.write_bytes(b"staged")
+    (tmp_path / "image.qcow2.digest").write_text(DIGEST)
+    image = {"oras": {"url": REF}, "disk": {"path": str(disk)}}
+
+    assert mod.diskimage_from_oras(FakeCijoe(), image, refresh=True) == 0
+
+
+def test_a_tag_that_names_what_another_staged_is_asked_about_once(
+    tmp_path, monkeypatch
+):
+    asked = []
+    monkeypatch.setattr(
+        mod.oras, "resolve_ref", lambda ref: asked.append(ref) or Resolved(DIGEST)
+    )
+    disk = tmp_path / "image.qcow2"
+    disk.write_bytes(b"staged")
+    (tmp_path / "image.qcow2.digest").write_text(DIGEST)
+    (tmp_path / "image.qcow2.ref").write_text(TAG.replace("v1.2.3", "v1.2.2"))
+    image = {"oras": {"url": TAG}, "disk": {"path": str(disk)}}
+
+    assert mod.diskimage_from_oras(FakeCijoe(), image) == 0
+    assert mod.diskimage_from_oras(FakeCijoe(), image) == 0
+    assert len(asked) == 1
+
+
+def test_refresh_is_on_where_the_environment_sets_ci(tmp_path, monkeypatch):
+    from argparse import ArgumentParser
+
+    # A staged tag, and a registry that tells when it is asked
+    asked = []
+    monkeypatch.setattr(
+        mod.oras, "resolve_ref", lambda ref: asked.append(ref) or Resolved(DIGEST)
+    )
+    disk = tmp_path / "image.qcow2"
+    disk.write_bytes(b"staged")
+    (tmp_path / "image.qcow2.digest").write_text(DIGEST)
+    (tmp_path / "image.qcow2.ref").write_text(TAG)
+    image = {"oras": {"url": TAG}, "disk": {"path": str(disk)}}
+    cijoe = FakeCijoe({"system-imaging.images": {"example": image}})
+
+    def refreshes(argv, ci):
+        if ci:
+            monkeypatch.setenv("CI", "true")
+        else:
+            monkeypatch.delenv("CI", raising=False)
+        parser = ArgumentParser()
+        mod.add_args(parser)
+        asked.clear()
+        assert mod.main(parser.parse_args(argv), cijoe) == 0
+        return bool(asked)
+
+    assert not refreshes([], ci=False)
+    assert refreshes([], ci=True)
+    assert refreshes(["--refresh", "true"], ci=False)
+    assert refreshes(["--refresh"], ci=False)
+    assert not refreshes(["--refresh", "false"], ci=False)
+    assert refreshes(["--refresh", "false"], ci=True)
+
+
+def test_the_help_of_refresh_does_not_depend_on_the_environment(monkeypatch):
+    from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
+
+    def usage():
+        parser = ArgumentParser(formatter_class=ArgumentDefaultsHelpFormatter)
+        mod.add_args(parser)
+        return parser.format_help()
+
+    monkeypatch.delenv("CI", raising=False)
+    without = usage()
+    monkeypatch.setenv("CI", "true")
+    assert usage() == without

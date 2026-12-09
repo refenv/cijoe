@@ -13,3 +13,7 @@ CLI arguments
 * ``--pattern PATTERN``
 
   Pattern for image names to build (default: None)
+
+* ``--refresh [REFRESH]``
+
+  Ask the registry whether a staged tag has moved; always on in CI (default: False)
