@@ -16,12 +16,33 @@ plus an auth header. The blob is pulled with curl, which retries and resumes,
 then decompressed and converted to the qcow2 at ``disk.path``. A withcache curl
 shim, if one is configured in the environment, caches the transfer transparently.
 
+The pulled blob is compared with the digest the registry names for it, by its
+sha256, before anything is made from it; a blob that differs is discarded. It is
+kept next to the qcow2, named by that digest, until the image is staged, and
+once decompressed, the decompressed blob is kept in its place. So a staging that
+fails after the pull, say for lack of disk space, is retried from what is kept
+instead of from the registry, and an interrupted pull is resumed.
+
+The image is converted next to ``disk.path`` and renamed into place. The image
+staged before it is unlinked, never written to, so a guest whose boot drive is
+backed by it keeps a disk that does not change for as long as it runs.
+
 The pull is skipped when the pinned image is already staged, keyed on the content
 digest recorded in a stamp next to the qcow2; bumping the digest in the config
-re-stages. A tag, ``oras://...:v1.2.3``, is keyed on the digest it resolves to,
-so it is pulled once, and again only when the tag is moved. Without the
-registry, a staged tag is used only if it was staged from that same reference,
-which is kept next to the qcow2 too.
+re-stages. A tag, ``oras://...:v1.2.3``, is staged once: an image staged from the
+reference the config names now, which is kept next to the qcow2 too, is used as
+it is, without asking the registry. So a staged image needs no network, whichever
+way it is pinned.
+
+A tag can be moved, and a staged image does not show it. With ``refresh``, the
+registry is asked which digest the tag names now, and the image is staged again
+if that is not the one staged. Without the registry, ``refresh`` settles for the
+staged image. ``refresh`` is off unless asked for, and it is always on where the
+environment sets ``CI``, as CI systems do, whatever the step says. Elsewhere, a
+step asks for it with::
+
+    with:
+      refresh: true
 
 The qcow2 is grown by ``disk.grow`` (default ``8G``) beyond the image, as
 headroom the guest's rootfs grows into at boot; a guest that builds large
@@ -40,8 +61,11 @@ This script only runs on the initiator; it writes to the local filesystem.
 """
 import errno
 import gzip
+import hashlib
 import logging as log
+import os
 import tempfile
+import zlib
 from argparse import ArgumentParser
 from fnmatch import fnmatch
 from pathlib import Path
@@ -51,11 +75,26 @@ from withcache import oras
 from cijoe.qemu.wrapper import qemu_img
 
 
+def as_bool(value: str) -> bool:
+    """Whether 'value', of a step's 'with' or of the environment, says yes"""
+
+    return value.lower() in ("1", "true", "yes", "on")
+
+
 def add_args(parser: ArgumentParser):
     parser.add_argument("--pattern", type=str, help="Pattern for image names to build")
+    parser.add_argument(
+        "--refresh",
+        type=as_bool,
+        nargs="?",
+        const=True,
+        default=False,
+        help="Ask the registry whether a staged tag has moved; always on in CI",
+    )
 
 
 GROW = "8G"
+BLOCK_SIZE = 1 << 20
 
 
 def staged(digest: str, grow: str) -> str:
@@ -65,17 +104,59 @@ def staged(digest: str, grow: str) -> str:
     return digest if grow == GROW else f"{digest} +{grow}"
 
 
-def _curl(cijoe, url: str, headers: dict, dst: Path):
-    """Pull ``url`` to ``dst`` with curl; retries and resumes on failure."""
+def sha256_of(path: Path) -> str:
+    """The digest of the file at 'path', in the form a registry names it"""
 
-    hdrs = " ".join(f"-H '{key}: {val}'" for key, val in headers.items())
-    err, _ = cijoe.run_local(
-        f"curl -fL --retry 5 --retry-all-errors -C - {hdrs} -o {dst} '{url}'"
-    )
-    return err
+    sha = hashlib.sha256()
+    with open(path, "rb") as file:
+        while chunk := file.read(BLOCK_SIZE):
+            sha.update(chunk)
+    return f"sha256:{sha.hexdigest()}"
 
 
-def diskimage_from_oras(cijoe, image: dict):
+def fetch(cijoe, resolved, blob: Path):
+    """Have the blob that 'resolved' names at 'blob', verified against its digest"""
+
+    if blob.exists():
+        log.info(f"blob already pulled to {blob}; skipping pull")
+        return 0
+
+    # A pull may have completed without the rename below; curl has nothing to
+    # resume then, and fails on asking the registry for it
+    part = blob.with_name(f"{blob.name}.part")
+    if not (part.exists() and sha256_of(part) == resolved.digest):
+        hdrs = " ".join(f"-H '{key}: {val}'" for key, val in resolved.headers.items())
+        err, _ = cijoe.run_local(
+            f"curl -fL --retry 5 --retry-all-errors -C - {hdrs} -o {part} "
+            f"'{resolved.blob_url}'"
+        )
+        if err:
+            log.error(f"curl({resolved.blob_url}): failed; a rerun resumes at {part}")
+            return err
+
+        if (digest := sha256_of(part)) != resolved.digest:
+            log.error(f"{part} is {digest}, expected {resolved.digest}; discarding")
+            part.unlink()
+            return errno.EIO
+
+    part.rename(blob)
+    return 0
+
+
+def gunzip(src: Path, dst: Path):
+    """Decompress 'src' to 'dst' sparsely; disk images are mostly zeros"""
+
+    zero_block = b"\0" * BLOCK_SIZE
+    with gzip.open(src, "rb") as compressed, open(dst, "wb") as out:
+        while chunk := compressed.read(BLOCK_SIZE):
+            if len(chunk) == BLOCK_SIZE and chunk == zero_block:
+                out.seek(BLOCK_SIZE, 1)
+            else:
+                out.write(chunk)
+        out.truncate()
+
+
+def diskimage_from_oras(cijoe, image: dict, refresh: bool = False):
     """Resolve the oras source, pull it, and convert it to the disk image"""
 
     if not (oras_src := image.get("oras", {})):
@@ -91,91 +172,101 @@ def diskimage_from_oras(cijoe, image: dict):
     disk_path = Path(disk_path)
     grow = disk.get("grow", GROW)
 
-    # Skip when the pinned image is already staged; the content digest is kept in
-    # a stamp next to the qcow2 and a digest bump in the config re-stages. A tag
-    # is resolved to the digest it names now, so it is staged once, and again
-    # only if the tag moves.
     try:
         ref = oras.parse_ref(url)
     except oras.OrasError as exc:
         log.error(f"invalid .oras.url: {exc}")
         return errno.EINVAL
+
+    # What is staged is told by the stamps next to the qcow2: the content digest,
+    # with the growth when it is not the default, and the reference it was
+    # staged from. A digest names its content, so an image staged from it is the
+    # image. A tag is taken to name what it did when it was staged, unless
+    # 'refresh' asks the registry.
     stamp = Path(f"{disk_path}.digest")
     origin = Path(f"{disk_path}.ref")
-    resolved = None
+    stamped = stamp.read_text().strip() if disk_path.exists() and stamp.exists() else ""
     if ref.digest:
-        digest = ref.digest
+        is_staged = stamped == staged(ref.digest, grow)
+        refresh = False
     else:
-        try:
-            resolved = oras.resolve_ref(ref)
-        except oras.OrasError as exc:
-            # A staged tag needs no registry, as a staged digest does not, as
-            # long as it was staged from the reference the config names now
-            if (
-                disk_path.exists()
-                and stamp.exists()
-                and origin.exists()
-                and origin.read_text().strip() == url
-            ):
-                log.warning(f"cannot resolve {url} ({exc}); using staged {disk_path}")
-                return 0
-            log.error(f"cannot resolve {url}: {exc}")
-            return errno.EHOSTUNREACH
-        digest = resolved.digest
-    if (
-        digest
-        and disk_path.exists()
-        and stamp.exists()
-        and stamp.read_text().strip() == staged(digest, grow)
-    ):
-        log.info(f"image already staged at {disk_path} ({digest}); skipping pull")
+        is_staged = (
+            bool(stamped)
+            and (stamped.partition(" +")[2] or GROW) == grow
+            and origin.exists()
+            and origin.read_text().strip() == url
+        )
+    if is_staged and not refresh:
+        log.info(f"image already staged at {disk_path} from {url}; skipping pull")
         return 0
 
-    if resolved is None:
-        try:
-            resolved = oras.resolve_ref(ref)
-        except oras.OrasError as exc:
-            log.error(f"cannot resolve {url}: {exc}")
-            return errno.EHOSTUNREACH
-    disk_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        resolved = oras.resolve_ref(ref)
+    except oras.OrasError as exc:
+        if is_staged:
+            log.warning(f"cannot resolve {url} ({exc}); using staged {disk_path}")
+            return 0
+        log.error(f"cannot resolve {url}: {exc}")
+        return errno.EHOSTUNREACH
+    digest = resolved.digest
+    if stamped == staged(digest, grow):
+        log.info(f"image already staged at {disk_path} ({digest}); skipping pull")
+        origin.write_text(url)
+        return 0
 
-    # Workdir on disk_path's filesystem; a /tmp overlay may be too small for the
-    # decompressed image.
-    with tempfile.TemporaryDirectory(dir=disk_path.parent) as workdir:
-        blob = Path(workdir) / "image.blob"
-        if err := _curl(cijoe, resolved.blob_url, dict(resolved.headers), blob):
-            log.error(f"curl({resolved.blob_url}): failed")
+    store = disk_path.parent
+    store.mkdir(parents=True, exist_ok=True)
+
+    # What is left of staging other images is of no use to this one, and large
+    name = digest.replace(":", "-")
+    blob, raw = store / f"{name}.blob", store / f"{name}.raw"
+    for other in store.glob("sha256-*"):
+        if not other.name.startswith(name):
+            other.unlink()
+
+    # gzip-compressed artifacts are decompressed, anything else is handed to the
+    # converter as-is. The decompressed blob takes the blob's place; holding both
+    # until the image is converted would take the room that the image needs.
+    if not raw.exists():
+        if err := fetch(cijoe, resolved, blob):
             return err
-
-        # gzip-compressed artifacts decompress sparsely (disk images are mostly
-        # zeros); anything else is handed to the converter as-is.
         with open(blob, "rb") as peek:
             gzipped = peek.read(2) == b"\x1f\x8b"
-        src, src_fmt = blob, ""
         if gzipped:
-            src, src_fmt = Path(workdir) / "image.raw", "-f raw "
-            block_size = 1 << 20
-            zero_block = b"\0" * block_size
-            with gzip.open(blob, "rb") as compressed, open(src, "wb") as out:
-                while chunk := compressed.read(block_size):
-                    if len(chunk) == block_size and chunk == zero_block:
-                        out.seek(block_size, 1)
-                    else:
-                        out.write(chunk)
-                out.truncate()
-            blob.unlink(missing_ok=True)
+            part = raw.with_name(f"{raw.name}.part")
+            try:
+                gunzip(blob, part)
+            except (OSError, EOFError, zlib.error) as exc:
+                log.error(f"gunzip({blob}): {exc}")
+                part.unlink(missing_ok=True)
+                return getattr(exc, "errno", None) or errno.EIO
+            part.rename(raw)
+            blob.unlink()
+    src, src_fmt = (raw, "-f raw ") if raw.exists() else (blob, "")
 
-        if err := qemu_img(cijoe, f"convert {src_fmt}{src} -O qcow2 {disk_path}")[0]:
-            log.error(f"qemu-img convert({src} -> {disk_path}): failed")
+    # Workdir on disk_path's filesystem; a /tmp overlay may be too small for the
+    # image, and the rename into place must not cross filesystems.
+    with tempfile.TemporaryDirectory(dir=store) as workdir:
+        # Make room for the image by unlinking the one it replaces. A guest
+        # running off that one keeps it open, and thereby intact.
+        for path in (stamp, origin, disk_path):
+            path.unlink(missing_ok=True)
+
+        qcow2 = Path(workdir) / "image.qcow2"
+        if err := qemu_img(cijoe, f"convert {src_fmt}{src} -O qcow2 {qcow2}")[0]:
+            log.error(f"qemu-img convert({src} -> {qcow2}): failed")
             return err
 
-    # Headroom for the guest; cloud-init growpart grows the rootfs at boot.
-    if err := qemu_img(cijoe, f"resize {disk_path} +{grow}")[0]:
-        log.error(f"qemu-img resize({disk_path}): failed")
-        return err
+        # Headroom for the guest; cloud-init growpart grows the rootfs at boot.
+        if err := qemu_img(cijoe, f"resize {qcow2} +{grow}")[0]:
+            log.error(f"qemu-img resize({qcow2}): failed")
+            return err
+
+        qcow2.replace(disk_path)
 
     stamp.write_text(staged(digest, grow))
     origin.write_text(url)
+    src.unlink()
     qemu_img(cijoe, f"info {disk_path}")
     return 0
 
@@ -184,6 +275,11 @@ def main(args, cijoe):
     """Build disk images for system-imaging entries with an oras source"""
 
     pattern = getattr(args, "pattern", None) or "*"
+
+    # CI turns 'refresh' on here, not as the argument's default, so that the
+    # script's --help, which the documentation is generated from, reads the same
+    # everywhere
+    refresh = getattr(args, "refresh", False) or as_bool(os.environ.get("CI", ""))
 
     if not (images := cijoe.getconf("system-imaging.images", {})):
         log.error("missing: 'system-imaging.images' in configuration file")
@@ -197,7 +293,7 @@ def main(args, cijoe):
             continue
 
         log.info(f"building oras image: {image_name}")
-        if err := diskimage_from_oras(cijoe, image):
+        if err := diskimage_from_oras(cijoe, image, refresh):
             log.error(f"diskimage_from_oras({image_name}): err({err})")
             return err
         built += 1
