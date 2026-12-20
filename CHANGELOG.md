@@ -10,6 +10,25 @@ Sections with "(Upcoming)" describe changes on the roadmap for CIJOE.
 Changes on the `master` branch, from the latest version tag up to and including
 HEAD can be subject to a git rebase.
 
+## 0.9.72
+
+`system_imaging.diskimage_from_oras` keeps a pulled blob next to `disk.path`
+until the image is staged, so a staging that fails after the pull, for example
+for lack of disk space, is retried from the kept file instead of from the
+registry. An interrupted pull is resumed, or started over where the server
+cannot resume it, and the pulled file is compared with the sha256 digest that
+the registry names before it is used. The new image is converted beside the old
+one and renamed into place, so a guest running off the old image keeps an intact
+disk. Runs that stage the same `disk.path` at once take turns, by a lock on
+`<disk.path>.lock`.
+
+An image staged from a tag is used without a registry request when its `.ref`
+stamp holds the reference that the config names, as a digest-pinned image
+already was, so starting from a staged image needs no network. This changes a
+default: outside CI, a tag moved to other content is picked up only with
+`--refresh`, given by a step as `refresh: true` under `with`, or after the
+staged image is removed. Where the environment sets `CI`, refresh is always on.
+
 ## 0.9.71
 
 Nineteen fixes from a sweep of core, cli, qemu and system_imaging. Three change
