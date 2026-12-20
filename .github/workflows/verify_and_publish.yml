@@ -111,6 +111,13 @@ jobs:
       with:
         python-version: ${{ matrix.python-version }}
 
+    # pipx 1.21.3 exits with "cannot trust the Python interpreter" when a directory
+    # on the interpreter's path is group-writable; the runner image installs
+    # Python.framework with g+w for group 0
+    - name: Python.framework without group write
+      if: runner.os == 'macOS'
+      run: sudo chmod -R g-w /Library/Frameworks/Python.framework
+
     - name: Python dependencies and their versions
       run: |
         make deps
