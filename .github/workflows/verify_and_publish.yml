@@ -3,7 +3,8 @@ name: verify_and_publish
 
 # 'ci-result' is the one check for main to require. Which groups of jobs a run
 # runs is decided by .github/ci/plan.py, and 'ci-result' requires that each job
-# the plan selected succeeded; see .github/ci/verdict.py.
+# the plan selected succeeded; see .github/ci/verdict.py. In the merge queue, a
+# group of jobs that passed on the same tree in an earlier run is skipped.
 #
 # Changing a label starts no run: a run on 'labeled' would post a 'ci-result'
 # for the same commit and could replace a failed one. Push, or re-run, after
@@ -12,6 +13,7 @@ on:
   workflow_dispatch:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
+  merge_group:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -26,8 +28,10 @@ jobs:
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
     outputs:
+      tree: ${{ steps.plan.outputs.tree }}
       release: ${{ steps.plan.outputs.release }}
       run-fast: ${{ steps.plan.outputs.run-fast }}
 
@@ -50,6 +54,8 @@ jobs:
     - name: Decide which groups of jobs run
       id: plan
       env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
         EVENT: ${{ github.event_name }}
         VERSION: ${{ steps.ready.outputs.version }}
       run: python3 .github/ci/plan.py
@@ -397,14 +403,22 @@ jobs:
     - name: Coveralls upload
       uses: coverallsapp/github-action@v2
 
-  # The jobs of the group 'fast' passed
+  # The jobs of the group 'fast' passed, on the tree that plan.py looks for in
+  # the merge queue
   fast:
     needs: [plan, format, build, unittest, examples, test_cli]
     if: needs.plan.outputs.run-fast == 'true'
     runs-on: ubuntu-latest
     steps:
-    - name: Record that the group passed
-      run: echo "format, build, unittest, examples and test_cli passed"
+    - name: Record that the group passed on this tree
+      run: echo "${{ github.run_id }}" > passed
+
+    - uses: actions/upload-artifact@v6.0.0
+      with:
+        name: passed-fast-${{ needs.plan.outputs.tree }}
+        path: passed
+        retention-days: 30
+        overwrite: true
 
   # The one check for main to require, which reports on every run that is not
   # of a draft
