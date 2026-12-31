@@ -251,6 +251,8 @@ def config_targets(config_dict: dict) -> list:
     for name, target in targets.items():
         if not isinstance(target, dict) or not isinstance(target.get("ssh"), dict):
             errors.append(f"The target {name} has no [cijoe.targets.{name}.ssh].")
+        elif not isinstance(target.get("scp", {}), dict):
+            errors.append(f"The key cijoe.targets.{name}.scp must be a table.")
 
     default = options.get("default_target")
     if default is not None and default not in [*targets, "initiator"]:

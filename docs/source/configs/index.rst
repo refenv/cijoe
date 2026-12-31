@@ -88,6 +88,17 @@ that follow, with a keepalive every 30 seconds. When it has dropped, for example
 because the remote rebooted, it is made again on next use. ``cijoe.close()``
 closes it; otherwise it is closed as Python exits.
 
+``cijoe.put()`` and ``cijoe.get()`` copy over **scp**, with the :scp:`scp <>`
+package. A copy fails when the target's scp takes longer than 60 seconds to
+answer. On a slow link, the answer to the last data of a file comes only once
+the data still in flight has arrived. The values of the optional table ``[cijoe.targets.<name>.scp]`` are the arguments
+for ``SCPClient()``, for example a longer wait for a busy target:
+
+.. code-block:: toml
+
+   [cijoe.targets.guest.scp]
+   socket_timeout = 120
+
 Configuring multiple targets
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

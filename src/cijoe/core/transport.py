@@ -7,7 +7,7 @@ import subprocess
 import weakref
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Union
+from typing import Optional, Union
 
 import paramiko
 from scp import SCPClient
@@ -93,13 +93,26 @@ class Local(Transport):
 # Keeps the NAT and firewall state of an idle kept connection alive
 KEEPALIVE_SECONDS = 30
 
+# How long a copy waits for each answer of the target's scp. The answer to the
+# last data comes once the data still in flight has arrived, which on a slow
+# link took longer than the scp package's own default of 10 s
+SCP_SOCKET_TIMEOUT = 60.0
+
 
 class SSH(Transport):
     """Provide cmd/push/pull over SSH"""
 
-    def __init__(self, config, output_path, ssh_params: Union[dict, str]):
+    def __init__(
+        self,
+        config,
+        output_path,
+        ssh_params: Union[dict, str],
+        scp_params: Optional[dict] = None,
+    ):
         """Initialize the CIJOE SSH Transport, 'ssh_params' as a target's
-        [cijoe.targets.<name>.ssh] gives them; a target's name, as it once took a
+        [cijoe.targets.<name>.ssh] gives them, for paramiko's SSHClient.connect(),
+        and 'scp_params' as its [cijoe.targets.<name>.scp] gives them, for
+        SCPClient(), such as 'socket_timeout'; a target's name, as it once took a
         transport's, is deprecated"""
 
         if isinstance(ssh_params, str):
@@ -117,6 +130,7 @@ class SSH(Transport):
 
         self.ssh = paramiko.SSHClient()
         self.ssh_params = ssh_params
+        self.scp_params = {"socket_timeout": SCP_SOCKET_TIMEOUT, **(scp_params or {})}
 
         # Using the 'AutoAddPolicy()' *without* load_system_host_keys(), by doing so,
         # then Paramiko does not know any hosts, and simply adds them first time they
@@ -150,7 +164,7 @@ class SSH(Transport):
             self.ssh.connect(**self.ssh_params)
             transport = self.ssh.get_transport()
             transport.set_keepalive(KEEPALIVE_SECONDS)
-            self.scp = SCPClient(transport)
+            self.scp = SCPClient(transport, **self.scp_params)
         except BaseException:
             # paramiko starts the transport before it authenticates, so a failed
             # connect can leave one active, which the next use must not take

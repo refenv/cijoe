@@ -84,6 +84,7 @@ extlinks = {
         None,
     ),
     "puppet": ("https://puppet.com/%s", None),
+    "scp": ("https://github.com/jbardin/scp.py%s", None),
     "pytest": ("https://docs.pytest.org/%s", None),
     "python_argparse": ("https://docs.python.org/3/library/argparse.html%s", None),
     "python": ("https://www.python.org/%s", None),
