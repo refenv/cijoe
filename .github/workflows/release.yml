@@ -40,11 +40,11 @@ jobs:
       with:
         version-file: src/cijoe/core/__init__.py
         version-pattern: '^__version__ = "([^"]+)"$'
-        workflows: verify_and_publish.yml
+        workflows: ci.yml
 
     - name: Download the build the pull request tested
       env:
-        RUN: ${{ fromJSON(steps.check.outputs.runs)['verify_and_publish.yml'] }}
+        RUN: ${{ fromJSON(steps.check.outputs.runs)['ci.yml'] }}
         VERSION: ${{ steps.check.outputs.version }}
       run: |
         gh run download "$RUN" --repo "$REPO" --name dist --dir "$RUNNER_TEMP/dist"

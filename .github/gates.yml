@@ -1,0 +1,8 @@
+---
+# The gates of this project, and the files that select each one; see the README
+# of refenv/gha-gates
+extended:
+- 'src/**'
+- 'pyproject.toml'
+- '.github/workflows/ci.yml'
+- '.github/workflows/extended.yml'

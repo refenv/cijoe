@@ -1,0 +1,27 @@
+---
+name: gates
+
+# GitHub runs this file from main with a token that can write, also for a pull
+# request from a fork. Never check out or run the code of a pull request here.
+on:
+  pull_request_target:
+    types: [opened, ready_for_review, labeled, unlabeled]
+  issue_comment:
+    types: [created]
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  respond:
+    if: github.event_name != 'issue_comment' || startsWith(github.event.comment.body, '/gates:')
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: write
+      statuses: write
+    steps:
+    - uses: refenv/gha-gates/respond@v1
