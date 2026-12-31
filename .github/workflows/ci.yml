@@ -1,22 +1,21 @@
 ---
-name: verify_and_publish
+name: ci
 
-# 'ci-result' is the one check for main to require. Which groups of jobs a run
-# runs is decided by .github/ci/plan.py, and 'ci-result' requires that each job
-# the plan selected succeeded; see .github/ci/verdict.py. In the merge queue, a
-# group of jobs that passed on the same tree in an earlier run is skipped.
-#
-# Changing a label starts no run: a run on 'labeled' would post a 'ci-result'
-# for the same commit and could replace a failed one. Push, or re-run, after
-# changing a label.
+# 'ci-result' is the one check for main to require. The jobs other than the
+# gate 'extended' run on every pull request. The jobs of extended.yml run in the
+# merge queue, for a pull request labelled 'gate:extended', or on the pull
+# request after a '/gates:now' comment. A pull request whose last commit is
+# 'ver: bump to v<version>' runs every gate. Which gates run is decided by
+# refenv/gha-gates/plan, with the files in .github/gates.yml; see the README of
+# refenv/gha-gates.
 on:
-  workflow_dispatch:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
   merge_group:
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
@@ -26,14 +25,14 @@ defaults:
 jobs:
   plan:
     if: github.event.pull_request.draft != true
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       actions: read
       contents: read
+      pull-requests: read
     outputs:
+      run: ${{ steps.plan.outputs.run }}
       tree: ${{ steps.plan.outputs.tree }}
-      release: ${{ steps.plan.outputs.release }}
-      run-fast: ${{ steps.plan.outputs.run-fast }}
 
     steps:
     - name: Grab the commit this run tests
@@ -44,25 +43,17 @@ jobs:
     # A release pull request must bump completely and hold all of its base, as
     # the release is made only from the tree these checks ran on
     - name: Check whether the pull request releases a version
-      id: ready
       if: github.event_name == 'pull_request'
       uses: refenv/gha-project-auto-release/ready@v1
       with:
         version-file: src/cijoe/core/__init__.py
         version-pattern: '^__version__ = "([^"]+)"$'
 
-    - name: Decide which groups of jobs run
-      id: plan
-      env:
-        GH_TOKEN: ${{ github.token }}
-        REPO: ${{ github.repository }}
-        EVENT: ${{ github.event_name }}
-        VERSION: ${{ steps.ready.outputs.version }}
-      run: python3 .github/ci/plan.py
+    - id: plan
+      uses: refenv/gha-gates/plan@v1
 
   format:
     needs: plan
-    if: needs.plan.outputs.run-fast == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -93,9 +84,9 @@ jobs:
       run: |
         make format-all
 
+  # The extended jobs install this build too
   build:
     needs: plan
-    if: needs.plan.outputs.run-fast == 'true'
     runs-on: ubuntu-latest
     steps:
     - name: Grab source
@@ -123,7 +114,6 @@ jobs:
 
   unittest:
     needs: [plan, format, build]
-    if: needs.plan.outputs.run-fast == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -187,7 +177,6 @@ jobs:
 
   examples:
     needs: [plan, format, build]
-    if: needs.plan.outputs.run-fast == 'true'
     runs-on: ubuntu-22.04
 
     # This is needed for 'guestmount' / 'libguestfs'
@@ -283,7 +272,6 @@ jobs:
 
   test_cli:
     needs: [plan, format, build]
-    if: needs.plan.outputs.run-fast == 'true'
     runs-on: ubuntu-22.04
 
     # This is needed for 'guestmount' / 'libguestfs'
@@ -362,6 +350,8 @@ jobs:
         if-no-files-found: error
 
 
+  # Not in the needs of 'ci-result', so that an outage of Coveralls does not
+  # block a merge
   publish-coverage:
     runs-on: ${{ matrix.os }}
     needs: [examples, test_cli, unittest]
@@ -403,36 +393,24 @@ jobs:
     - name: Coveralls upload
       uses: coverallsapp/github-action@v2
 
-  # The jobs of the group 'fast' passed, on the tree that plan.py looks for in
-  # the merge queue
-  fast:
-    needs: [plan, format, build, unittest, examples, test_cli]
-    if: needs.plan.outputs.run-fast == 'true'
-    runs-on: ubuntu-latest
-    steps:
-    - name: Record that the group passed on this tree
-      run: echo "${{ github.run_id }}" > passed
+  extended:
+    needs: [plan, build]
+    if: fromJSON(needs.plan.outputs.run).extended
+    uses: ./.github/workflows/extended.yml
 
-    - uses: actions/upload-artifact@v6.0.0
-      with:
-        name: passed-fast-${{ needs.plan.outputs.tree }}
-        path: passed
-        retention-days: 30
-        overwrite: true
-
-  # The one check for main to require, which reports on every run that is not
-  # of a draft
+  # In the merge queue the action sets 'ci-result' as a status, which stays
+  # pending while a failed gate runs again, so the job has another name there
   ci-result:
-    needs: [plan, fast]
+    name: ${{ github.event_name == 'merge_group' && 'verdict' || 'ci-result' }}
+    needs: [plan, format, build, unittest, examples, test_cli, extended]
     if: always() && github.event.pull_request.draft != true
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      statuses: write
     steps:
-    - uses: actions/checkout@v5.0.1
+    - uses: refenv/gha-gates/verdict@v1
       with:
-        sparse-checkout: .github/ci/verdict.py
-        sparse-checkout-cone-mode: false
-
-    - name: Check the results of the jobs
-      env:
-        NEEDS: ${{ toJSON(needs) }}
-      run: python3 .github/ci/verdict.py <<< "$NEEDS"
+        needs: ${{ toJSON(needs) }}

@@ -1,7 +1,9 @@
 ---
 name: extended
-run-name: extended ${{ inputs.ref || github.head_ref || 'latest release' }}
+run-name: extended ${{ inputs.ref || 'latest release' }}
 
+# The gate 'extended' of the workflow 'ci', which calls this with the build of
+# its run. Run by hand, this runs on a release.
 on:
   workflow_dispatch:
     inputs:
@@ -9,15 +11,12 @@ on:
         description: The release to run on; default, the latest release
         required: false
         default: ""
-  pull_request:
-    types: [opened, reopened, synchronize, labeled]
-
-concurrency:
-  group: >-
-    ${{ github.workflow }}-${{ github.ref }}-${{ inputs.ref }}${{
-      github.event.action == 'labeled' && github.event.label.name != 'extended'
-      && format('-{0}', github.run_id) || '' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  workflow_call:
+    inputs:
+      called:
+        description: Use the build of the calling run
+        type: boolean
+        default: true
 
 defaults:
   run:
@@ -25,36 +24,21 @@ defaults:
 
 jobs:
   build:
-    if: >-
-      github.event_name != 'pull_request' ||
-      (contains(github.event.pull_request.labels.*.name, 'extended') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'extended'))
     runs-on: ubuntu-latest
     steps:
-    - name: Get the pull request's build, or the release's
+    - name: Get the release's build
+      if: '!inputs.called'
       env:
         GH_TOKEN: ${{ github.token }}
         REPO: ${{ github.repository }}
-        HEAD: ${{ github.event.pull_request.head.sha }}
         RELEASE: ${{ inputs.ref }}
       run: |
-        if [ "${{ github.event_name }}" = "pull_request" ]; then
-          for _ in $(seq 60); do
-            run=$(gh run list --repo "$REPO" --workflow verify_and_publish.yml \
-              --commit "$HEAD" --limit 1 --json databaseId --jq '.[0].databaseId')
-            if [ -n "$run" ] &&
-              gh run download "$run" --repo "$REPO" --name dist --dir dist; then
-              break
-            fi
-            sleep 10
-          done
-        else
-          gh release download ${RELEASE:+"$RELEASE"} --repo "$REPO" \
-            --pattern 'cijoe-*' --dir dist
-        fi
+        gh release download ${RELEASE:+"$RELEASE"} --repo "$REPO" \
+          --pattern 'cijoe-*' --dir dist
         ls dist/cijoe-*.tar.gz
 
     - name: Upload the build
+      if: '!inputs.called'
       uses: actions/upload-artifact@v6.0.0
       with:
         name: dist
