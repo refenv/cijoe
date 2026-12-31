@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 import paramiko
-from scp import SCPClient
+from scp import SCPClient, SCPException
 
 from cijoe.core.misc import deprecated
 from cijoe.core.resources import Config
@@ -98,6 +98,10 @@ KEEPALIVE_SECONDS = 30
 # link took longer than the scp package's own default of 10 s
 SCP_SOCKET_TIMEOUT = 60.0
 
+# What SCPClient raises for most of its waits; for some, such as the wait for
+# the next file of a get(), it lets the bare socket.timeout through
+SCP_TIMEOUT = "Timeout waiting for scp response"
+
 
 class SSH(Transport):
     """Provide cmd/push/pull over SSH"""
@@ -174,10 +178,13 @@ class SSH(Transport):
     def close(self):
         """Close the connection; the next run()/get()/put() connects again"""
 
+        # Closing the connection first closes the scp channel, as SCPClient.close()
+        # otherwise waits, without a timeout, for the exit status of an scp that
+        # stalled
+        self.ssh.close()
         if self.scp is not None:
             self.scp.close()
             self.scp = None
-        self.ssh.close()
 
     def run(self, cmd, cwd, env, cmd_output):
         """Invoke the given command"""
@@ -254,6 +261,9 @@ class SSH(Transport):
 
         try:
             self.scp.put(src, dst, recursive=True)
+        except TimeoutError as exc:
+            self.close()
+            raise SCPException(SCP_TIMEOUT) from exc
         except Exception:
             self.close()
             raise
@@ -272,6 +282,9 @@ class SSH(Transport):
 
         try:
             self.scp.get(src, dst, recursive=True)
+        except TimeoutError as exc:
+            self.close()
+            raise SCPException(SCP_TIMEOUT) from exc
         except Exception:
             self.close()
             raise

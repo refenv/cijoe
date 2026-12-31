@@ -1,6 +1,7 @@
 """
-cijoe.put() to a target whose scp answers late, against an SSH server in this
-process that runs no shell and plays the receiving end of 'scp -t'
+cijoe.put() and cijoe.get() with a target whose scp answers late or stalls,
+against an SSH server in this process that runs no shell and plays the other
+end of 'scp -t' and 'scp -f'
 """
 
 import socket
@@ -14,6 +15,10 @@ from cijoe.core.command import Cijoe
 from cijoe.core.resources import Config
 
 HOST_KEY = paramiko.RSAKey.generate(1024)
+
+# How long a stalled server waits before it closes the connection; a get() or
+# put() that is still running by then has not bounded the stall
+STALL = 30
 
 
 class Server(paramiko.ServerInterface):
@@ -34,9 +39,8 @@ class Server(paramiko.ServerInterface):
         return True
 
 
-def scp_sink(listener, delay, received):
-    """Accept one connection, and receive one file over 'scp -t', answering
-    the request 'delay' seconds late"""
+def serve(listener, play, done):
+    """Accept one connection, and run 'play' with the channel of its scp"""
 
     conn, _ = listener.accept()
     transport = paramiko.Transport(conn)
@@ -47,6 +51,19 @@ def scp_sink(listener, delay, received):
         channel = transport.accept(10)
         assert channel is not None
         server.exec.wait(10)
+        play(channel, done)
+    except (EOFError, OSError, paramiko.SSHException):
+        pass
+    finally:
+        done.wait(STALL)
+        transport.close()
+
+
+def sink(delay, received):
+    """The receiving end of 'scp -t', which answers the request 'delay' seconds
+    late and then receives one file"""
+
+    def play(channel, done):
         time.sleep(delay)
         channel.sendall(b"\x00")
         header = channel.recv(512)
@@ -61,26 +78,42 @@ def scp_sink(listener, delay, received):
         channel.sendall(b"\x00")
         channel.send_exit_status(0)
         channel.close()
-    except (EOFError, OSError, paramiko.SSHException):
-        pass
-    finally:
-        time.sleep(0.2)
-        transport.close()
+
+    return play
 
 
-def put(tmp_path, delay, scp_table=""):
-    """Whether cijoe.put() of a file succeeds to a target whose scp answers
-    'delay' seconds late, and what the target received"""
+def source(between):
+    """The sending end of 'scp -f' of a directory, which stalls inside its
+    second file, or, with 'between', after its first file"""
+
+    def play(channel, done):
+        channel.recv(1)
+        channel.sendall(b"D0755 0 payload\n")
+        channel.recv(1)
+        channel.sendall(b"C0644 1000 a\n")
+        channel.recv(1)
+        channel.sendall(b"a" * 1000 + b"\x00")
+        channel.recv(1)
+        if not between:
+            channel.sendall(b"C0644 1000 b\n")
+            channel.recv(1)
+            channel.sendall(b"b" * 500)
+        done.wait(STALL)
+
+    return play
+
+
+def copy(tmp_path, play, scp_table, get=False):
+    """What cijoe.put() of a file, or with 'get' cijoe.get() of a directory,
+    returns with a target that 'play' plays, and the seconds it took"""
 
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
     port = listener.getsockname()[1]
-    received: list = []
-    sink = threading.Thread(
-        target=scp_sink, args=(listener, delay, received), daemon=True
-    )
-    sink.start()
+    done = threading.Event()
+    server = threading.Thread(target=serve, args=(listener, play, done), daemon=True)
+    server.start()
 
     path = tmp_path / "config.toml"
     path.write_text(
@@ -93,29 +126,53 @@ def put(tmp_path, delay, scp_table=""):
         "allow_agent = false\n" + scp_table
     )
     config = Config(path)
-    errors = config.load()
-    assert errors == []
+    assert config.load() == []
     cijoe = Cijoe(config, tmp_path / "output", monitor=False)
 
-    src = tmp_path / "payload"
-    src.write_bytes(b"cijoe")
-    ok = cijoe.put(str(src), "payload")
-    sink.join(30)
+    begin = time.time()
+    if get:
+        ok = cijoe.get("payload", str(tmp_path / "received"))
+    else:
+        src = tmp_path / "payload"
+        src.write_bytes(b"cijoe")
+        ok = cijoe.put(str(src), "payload")
+    elapsed = time.time() - begin
+
+    done.set()
+    server.join(STALL)
     listener.close()
-    return ok, received
+    return ok, elapsed
+
+
+SCP_1_S = "[cijoe.targets.slow.scp]\nsocket_timeout = 1\n"
 
 
 def test_the_default_waits_for_an_scp_answer_after_10_s(tmp_path):
-    ok, received = put(tmp_path, delay=11)
+    received: list = []
+    ok, _ = copy(tmp_path, sink(11, received), "")
     assert ok
     assert received == [b"cijoe"]
 
 
 def test_the_scp_table_sets_the_wait(tmp_path, caplog):
-    scp = "[cijoe.targets.slow.scp]\nsocket_timeout = 1\n"
-    ok, received = put(tmp_path, delay=2, scp_table=scp)
+    received: list = []
+    ok, _ = copy(tmp_path, sink(2, received), SCP_1_S)
     assert not ok
     assert received == []
+    assert "Timeout waiting for scp response" in caplog.text
+
+
+def test_a_get_that_stalls_inside_a_file_fails(tmp_path, caplog):
+    ok, elapsed = copy(tmp_path, source(between=False), SCP_1_S, get=True)
+    assert not ok
+    assert elapsed < 10
+    assert "socket.timeout" in caplog.text
+
+
+def test_a_get_that_stalls_between_files_fails(tmp_path, caplog):
+    ok, elapsed = copy(tmp_path, source(between=True), SCP_1_S, get=True)
+    assert not ok
+    assert elapsed < 10
     assert "Timeout waiting for scp response" in caplog.text
 
 
