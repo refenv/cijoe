@@ -163,7 +163,7 @@ class Cijoe(object):
         targets = self.config.options.get("cijoe", {}).get("targets", {})
         for name, target in targets.items():
             self.targets[name] = transport.SSH(
-                self.config, self.output_path, target["ssh"]
+                self.config, self.output_path, target["ssh"], target.get("scp")
             )
 
         self.targets["initiator"] = transport.Local(self.config, self.output_path)
