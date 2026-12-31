@@ -163,14 +163,18 @@ test:
 	@echo "## ${PROJECT_NAME}: make test [DONE]"
 
 define release-help
-# Run release with twine
+# Upload the distributions of the GitHub release of this version to PyPI, as
+# the publish-release workflow attached them, after checking their sha256sums
 endef
 .PHONY: release
-release: all
+release:
 	@echo "## ${PROJECT_NAME}: make release"
 	@echo -n "# rel: "; date
-	@${TWINE} upload dist/*
-	@echo "## ${PROJECT_NAME}: make release"
+	@rm -rf dist-release
+	@gh release download v${CIJOE_VERSION} --repo refenv/cijoe --pattern 'cijoe-*' --dir dist-release
+	@cd dist-release && sha256sum -c *.sha256sum
+	@${TWINE} upload dist-release/cijoe-${CIJOE_VERSION}.tar.gz dist-release/cijoe-${CIJOE_VERSION}-*.whl
+	@echo "## ${PROJECT_NAME}: make release [DONE]"
 
 define clean-help
 # clean the Python build dirs (build, dist)

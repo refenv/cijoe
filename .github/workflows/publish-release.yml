@@ -1,0 +1,74 @@
+---
+name: publish-release
+
+# When a pull request that bumps the version reaches main, tag main and create
+# the GitHub Release, with the distributions that the pull request's 'ci' run
+# built. That run tested every gate on the tree that main now has. Nothing is
+# uploaded to PyPI, as an upload cannot be undone; a maintainer uploads the
+# release's distributions with 'make release'.
+on:
+  push:
+    branches: [main]
+
+# Queued, never cancelled: a release cut off halfway could leave a tag without
+# its release
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    if: "startsWith(github.event.head_commit.message, 'ver: bump to v')"
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+
+    steps:
+    - uses: actions/checkout@v5.0.1
+
+    - name: Find the 'ci' run of the merged pull request on this tree
+      id: check
+      uses: refenv/gha-project-auto-release/check@v1
+      with:
+        version-file: src/cijoe/core/__init__.py
+        version-pattern: '^__version__ = "([^"]+)"$'
+        workflows: ci.yml
+        jobs: |
+          ci.yml: ci-result
+
+    # check@v1 picks the latest successful run on the pull request's head. The
+    # same head against another base tests another tree.
+    - name: Check that the run tested the tree of main
+      env:
+        RUN: ${{ fromJSON(steps.check.outputs.runs || '{}')['ci.yml'] }}
+      run: |
+        tree=$(git rev-parse 'HEAD^{tree}')
+        names=$(gh api --paginate "repos/$REPO/actions/runs/$RUN/artifacts" --jq '.artifacts[].name')
+        if ! grep -qx "passed-$tree" <<< "$names"; then
+          echo "::error::run $RUN did not test the tree of main, $tree"
+          exit 1
+        fi
+
+    - name: Collect the distributions from the pull request's run
+      env:
+        RUN: ${{ fromJSON(steps.check.outputs.runs || '{}')['ci.yml'] }}
+      run: |
+        gh run download "$RUN" --repo "$REPO" --name dist --dir assets
+        (cd assets && for file in *; do sha256sum "$file" > "$file.sha256sum"; done)
+        ls -l assets
+
+    - name: Tag and create the release
+      uses: refenv/gha-project-auto-release/release@v1
+      with:
+        version: ${{ steps.check.outputs.version }}
+        notes-file: ${{ steps.check.outputs.notes-file }}
+        assets: assets/*
