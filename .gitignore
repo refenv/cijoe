@@ -6,6 +6,7 @@ selftest_results
 *.egg-info
 build
 dist
+dist-release
 .cache
 .idea
 __pycache__
