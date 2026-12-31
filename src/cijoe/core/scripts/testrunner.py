@@ -53,9 +53,19 @@ True.
 
   Why this? This allows for executing pytests on a remote system which does not
   use cijoe.run(). Such as tests implemented in Python.
+
+With ``args.retry: true``, the tests that failed are run once more, with
+pytest's ``--last-failed``, and the step passes when they pass then. Each test
+that was retried is logged as a warning, and its failure is recorded in
+testreport.log with the outcome 'rerun', as pytest-rerunfailures records it.
+The first run then clears pytest's cache, which keeps the failures of
+earlier sessions for tests that a session did not run. The retry needs
+pytest's cache provider, so arguments with ``-p no:cacheprovider`` leave
+nothing to retry.
 """
 
 import copy
+import json
 import logging as log
 import uuid
 from argparse import ArgumentParser, _StoreAction
@@ -63,6 +73,9 @@ from pathlib import Path
 
 from cijoe.core.facts import Facts
 from cijoe.core.resources import dict_from_tomlfile, dict_to_tomlfile
+
+# pytest's exit code when tests ran and some of them failed
+TESTS_FAILED = 1
 
 
 def add_args(parser: ArgumentParser):
@@ -91,6 +104,13 @@ def add_args(parser: ArgumentParser):
     parser.add_argument(
         "--args", type=str, help="Additional arguments passed verbatim to 'pytest'."
     )
+    parser.add_argument(
+        "--retry",
+        choices=["true", "false"],
+        default=False,
+        action=StringToBoolAction,
+        help="Whether to run the tests that failed once more, passing when they pass",
+    )
 
 
 def pytest_cmdline(args, config_path, output_path, reportlog_path):
@@ -114,6 +134,67 @@ def pytest_cmdline(args, config_path, output_path, reportlog_path):
     cmdline += ["--random-order"] if random_order else []
 
     return cmdline
+
+
+def first_cmdline(args, config_path, output_path, reportlog_path):
+    """The pytest command-line of the first run, which clears the failures of
+    earlier sessions from pytest's cache when a retry may follow"""
+
+    cmdline = pytest_cmdline(args, config_path, output_path, reportlog_path)
+    return cmdline + ["--cache-clear"] if args.retry else cmdline
+
+
+def failed_tests(reportlog: Path) -> list:
+    """The tests that failed in the pytest-reportlog at 'reportlog', in order"""
+
+    failed: list = []
+    if not reportlog.exists():
+        return failed
+    for line in reportlog.read_text().splitlines():
+        record = json.loads(line)
+        if record.get("$report_type") != "TestReport":
+            continue
+        if record.get("outcome") == "failed" and record["nodeid"] not in failed:
+            failed.append(record["nodeid"])
+    return failed
+
+
+def merge_retry(reportlog: Path, retry_reportlog: Path, retried: list):
+    """Record the failures of 'retried' in 'reportlog' as reruns, and add the
+    test reports of the retry, at 'retry_reportlog', after them"""
+
+    lines = []
+    for line in reportlog.read_text().splitlines():
+        record = json.loads(line)
+        if (
+            record.get("$report_type") == "TestReport"
+            and record.get("outcome") == "failed"
+            and record["nodeid"] in retried
+        ):
+            record["outcome"] = "rerun"
+            line = json.dumps(record)
+        lines.append(line)
+
+    if retry_reportlog.exists():
+        for line in retry_reportlog.read_text().splitlines():
+            if json.loads(line).get("$report_type") == "TestReport":
+                lines.append(line)
+        retry_reportlog.unlink()
+
+    reportlog.write_text("\n".join(lines) + "\n")
+
+
+def retry_cmdline(args, config_path, output_path, reportlog_path, retried):
+    """The pytest command-line that runs the tests of 'retried' once more"""
+
+    for nodeid in retried:
+        log.warning(f"retrying the failed test: {nodeid}")
+
+    return pytest_cmdline(args, config_path, output_path, reportlog_path) + [
+        "--last-failed",
+        "--last-failed-no-failures",
+        "none",
+    ]
 
 
 def pytest_remote(args, cijoe):
@@ -153,7 +234,7 @@ def pytest_remote(args, cijoe):
     output_path = cwd / output_stem
     output_path_local = args.output / cijoe.output_ident / "output_pytest"
 
-    cmdline = pytest_cmdline(
+    cmdline = first_cmdline(
         args,
         str(config_path),
         str(output_path),
@@ -172,6 +253,18 @@ def pytest_remote(args, cijoe):
     # Retrieve testlog
     cijoe.get(str(reportlog_path), str(reportlog_path_local))
     log.info(reportlog_path_local)
+
+    retried = failed_tests(reportlog_path_local) if args.retry else []
+    if err == TESTS_FAILED and retried:
+        retry_path = cwd / f"cijoe-testreport-{rand}-retry.log"
+        retry_path_local = reportlog_path_local.with_name("testreport-retry.log")
+        cmdline = retry_cmdline(
+            args, str(config_path), str(output_path), str(retry_path), retried
+        )
+        err, _ = cijoe.run(" ".join(cmdline))
+        cijoe.get(str(retry_path), str(retry_path_local))
+        cijoe.run(f"rm {retry_path}")
+        merge_retry(reportlog_path_local, retry_path_local, retried)
 
     # TODO: Retrieve output
     cijoe.get(str(output_path), str(output_path_local))
@@ -196,7 +289,7 @@ def pytest_local(args, cijoe):
     """
 
     output_path = args.output / cijoe.output_ident
-    cmdline = pytest_cmdline(
+    cmdline = first_cmdline(
         args,
         str(args.config),
         str(output_path),
@@ -208,6 +301,16 @@ def pytest_local(args, cijoe):
         Facts(output_path / Facts.FILENAME, cijoe.facts.data).save()
 
     err, _ = cijoe.run_local(" ".join(cmdline))
+
+    reportlog = output_path / "testreport.log"
+    retried = failed_tests(reportlog) if args.retry else []
+    if err == TESTS_FAILED and retried:
+        retry_reportlog = output_path / "testreport-retry.log"
+        cmdline = retry_cmdline(
+            args, str(args.config), str(output_path), str(retry_reportlog), retried
+        )
+        err, _ = cijoe.run_local(" ".join(cmdline))
+        merge_retry(reportlog, retry_reportlog, retried)
 
     merge_tests_facts(cijoe, output_path / Facts.FILENAME)
 
