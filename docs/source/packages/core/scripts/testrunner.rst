@@ -21,3 +21,7 @@ CLI arguments
 * ``--args ARGS``
 
   Additional arguments passed verbatim to 'pytest'. (default: None)
+
+* ``--retry {true,false}``
+
+  Whether to run the tests that failed once more, passing when they pass (default: False)
